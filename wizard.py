@@ -182,9 +182,7 @@ class SetupWizardTool:
             for script, args in entries:
                 lines.append(f'tool="$top/{tools_dir}/{script}"')
                 lines.append(f'[ ! -x "$tool" ] || "$tool"{args} || exit $?')
-            hook = hooks_dir / name
-            hook.write_text("\n".join(lines) + "\n")
-            hook.chmod(0o755)
+            _write_hook(hooks_dir / name, "\n".join(lines) + "\n")
         for name in cls.LEGACY_HOOKS:
             (hooks_dir / name).unlink(missing_ok=True)
 
@@ -212,6 +210,7 @@ class SetupWizardTool:
         clone = self.config.project_mount_dir(mount_dir) / "devenv_utils"
         if clone.exists():
             print_green(f"devenv_utils working clone already present: {clone}")
+            _trust_foreign_clone(clone)
         else:
             subprocess.run(["git", "clone", DEVENV_UTILS_REPO_URL, str(clone)], check=True)
         self._install_git_hooks(clone, tools_dir=".")
@@ -531,14 +530,57 @@ class SetupWizardTool:
 
 def _git_common_dir(repo_root: Path) -> Path:
     """The git dir shared by every worktree of the repo at `repo_root`."""
-    common_dir = subprocess.run(
+    result = subprocess.run(
         ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
         cwd=repo_root,
         capture_output=True,
         text=True,
-        check=True,
-    ).stdout.strip()
-    return Path(common_dir)
+        check=False,
+    )
+    if result.returncode:
+        raise SetupException(
+            f"git could not read the repo at {repo_root}:\n{result.stderr.strip()}"
+        )
+    return Path(result.stdout.strip())
+
+
+def _trust_foreign_clone(clone: Path):
+    """Let git open `clone` when another user created it.
+
+    The working clone lives in the project mount, which several users of one
+    host can share (a group-writable directory). Whoever ran the wizard first
+    owns the clone, and git refuses every other user's commands there
+    ("dubious ownership") until the path is listed in their global
+    safe.directory. Adds that entry, once, for this path only.
+    """
+    if clone.stat().st_uid == os.getuid():
+        return
+    listed = subprocess.run(
+        ["git", "config", "--global", "--get-all", "safe.directory"],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.splitlines()
+    if str(clone) in listed or "*" in listed:
+        return
+    subprocess.run(["git", "config", "--global", "--add", "safe.directory", str(clone)], check=True)
+    print_green(f"{clone} is owned by another user; added it to git's global safe.directory.")
+
+
+def _write_hook(hook: Path, content: str):
+    """Write an executable hook, leaving it alone if it already matches.
+
+    The file is written beside the hook and renamed over it, so a hook another
+    user installed is replaced through the (group-writable) hooks directory
+    even when the file itself isn't writable to us. Group-writable, so the
+    next group member to run the wizard can do the same in place.
+    """
+    if hook.is_file() and os.access(hook, os.X_OK) and hook.read_text() == content:
+        return
+    tmp = hook.with_name(f".{hook.name}.{os.getpid()}.tmp")
+    tmp.write_text(content)
+    tmp.chmod(0o775)
+    os.replace(tmp, hook)
 
 
 def _mkdir_problem(target: Path) -> str | None:
